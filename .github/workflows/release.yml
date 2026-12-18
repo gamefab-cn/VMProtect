@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Workspace Tests & Web Console Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Web Console JS syntax
+        run: node --check crates/aegis-server/web/app.js
+      - name: Run full workspace tests
+        run: cargo test --workspace
+
+  build-linux-x64:
+    name: Package Linux x86_64 Server & CLI
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux x86_64 release binaries
+        run: cargo build --release -p aegis-cli -p aegis-server
+      - name: Package Linux x86_64 archive
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          STAGE="dist/aegis-${RELEASE_TAG}-linux-x86_64"
+          mkdir -p "$STAGE/bin" "$STAGE/include" "$STAGE/deploy"
+          cp target/release/aegis-server "$STAGE/bin/"
+          cp target/release/aegis-pack "$STAGE/bin/"
+          cp crates/aegis-sdk/include/*.h "$STAGE/include/"
+          cp deploy/Caddyfile "$STAGE/deploy/"
+          cp Dockerfile docker-compose.yml .env.example README.md "$STAGE/"
+          tar -C dist -czf "dist/aegis-${RELEASE_TAG}-linux-x86_64.tar.gz" "aegis-${RELEASE_TAG}-linux-x86_64"
+          ls -lh "dist/aegis-${RELEASE_TAG}-linux-x86_64.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: dist/aegis-*-linux-x86_64.tar.gz
+
+  build-windows-x64:
+    name: Package Windows x86_64 CLI, DLLs & SDK
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mingw-w64 cross-compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mingw-w64 zip
+      - name: Build Windows x64 CLI, DLLs, and C example
+        run: |
+          cargo build --release -p aegis-cli --target x86_64-pc-windows-gnu
+          bash examples/win64-client/build_win64.sh
+      - name: Inspect generated Windows x64 PE32+ artifacts
+        run: |
+          cargo run --release -p aegis-cli -- inspect target/x86_64-pc-windows-gnu/release/aegis-pack.exe
+          cargo run --release -p aegis-cli -- inspect dist/win64/win64_client.exe
+          cargo run --release -p aegis-cli -- inspect dist/win64/aegis_license.dll
+          cargo run --release -p aegis-cli -- inspect dist/win64/aegis_vm_runtime.dll
+      - name: Package Windows x86_64 archive
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          STAGE="dist/aegis-${RELEASE_TAG}-windows-x86_64"
+          mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/include" "$STAGE/examples"
+          cp target/x86_64-pc-windows-gnu/release/aegis-pack.exe "$STAGE/bin/"
+          cp dist/win64/aegis_license.dll "$STAGE/lib/"
+          cp dist/win64/aegis_vm_runtime.dll "$STAGE/lib/"
+          cp crates/aegis-sdk/include/*.h "$STAGE/include/"
+          cp dist/win64/win64_client.exe examples/win64-client/main.c "$STAGE/examples/"
+          cp README.md "$STAGE/"
+          (cd dist && zip -r "aegis-${RELEASE_TAG}-windows-x86_64.zip" "aegis-${RELEASE_TAG}-windows-x86_64")
+          ls -lh "dist/aegis-${RELEASE_TAG}-windows-x86_64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/aegis-*-windows-x86_64.zip
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [build-linux-x64, build-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum aegis-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cat > release_notes.md <<EOF
+          ## Aegis Authorization & x64 Protection Suite ${RELEASE_TAG}
+
+          ### 发布产物说明
+          - \`aegis-${RELEASE_TAG}-linux-x86_64.tar.gz\`：Linux x64 在线授权服务端（\`aegis-server\`，内置 SQLite 与 Web 管理控制台）、CLI 工具（\`aegis-pack\`）、C/C++ SDK 头文件与 Docker/Caddy 部署配置。
+          - \`aegis-${RELEASE_TAG}-windows-x86_64.zip\`：Windows x64 CLI 工具（\`aegis-pack.exe\`）、授权验签与 L3 虚拟机运行库（\`aegis_license.dll\`、\`aegis_vm_runtime.dll\`）、C/C++ SDK 头文件及集成示例（\`win64_client.exe\`）。
+          - \`SHA256SUMS.txt\`：所有发布包的 SHA-256 校验和。
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "Aegis Authorization Suite ${RELEASE_TAG}" \
+              --notes-file release_notes.md \
+              --generate-notes
+          fi
